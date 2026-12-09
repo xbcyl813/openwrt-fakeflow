@@ -141,17 +141,47 @@ presets_json() {
 	printf '{"domains":[%s],"sip_uris":[%s]}' "$out_hosts" "$out_sips"
 }
 
+detect_payload_type() {
+	local f="$1" base="$2" head_hex=""
+	case "$base" in
+		preset_quic_*) printf 'QUIC Initial'; return 0 ;;
+		preset_stun_*) printf 'STUN Binding'; return 0 ;;
+	esac
+
+	if command -v hexdump >/dev/null 2>&1; then
+		head_hex=$(dd if="$f" bs=1 count=12 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+	elif command -v od >/dev/null 2>&1; then
+		head_hex=$(dd if="$f" bs=1 count=12 2>/dev/null | od -An -tx1 -v | tr -d ' \n')
+	fi
+
+	case "$head_hex" in
+		16030[0-4]????01*)
+			printf 'TLS ClientHello' ;;
+		16030[0-4]*)
+			printf 'TLS Record' ;;
+		47455420*|504f535420*|4845414420*|50555420*|44454c45544520*|4f5054494f4e5320*)
+			printf 'HTTP/1.1 请求头' ;;
+		c300000001*)
+			printf 'QUIC Initial' ;;
+		0001????2112a442*)
+			printf 'STUN Binding' ;;
+		*)
+			printf '自定义二进制' ;;
+	esac
+}
+
 payloads_json() {
 	mkdir -p "$payload_dir"
-	local items="" first=1 f base sz
+	local items="" first=1 f base sz kind
 	for f in "$payload_dir"/*.bin; do
 		[ -f "$f" ] || continue
 		base="$(basename "$f")"
 		sz="$(wc -c < "$f" 2>/dev/null || echo 0)"
 		[ "$sz" -ge 1 ] && [ "$sz" -le 1200 ] || continue
+		kind="$(detect_payload_type "$f" "$base")"
 		[ "$first" = 1 ] || items="${items},"
 		first=0
-		items="${items}{\"name\":\"$(json_escape_str "$base")\",\"path\":\"$(json_escape_str "$f")\",\"size\":$sz}"
+		items="${items}{\"name\":\"$(json_escape_str "$base")\",\"path\":\"$(json_escape_str "$f")\",\"size\":$sz,\"kind\":\"$(json_escape_str "$kind")\"}"
 	done
 	printf '[%s]' "$items"
 }

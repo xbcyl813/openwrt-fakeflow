@@ -397,15 +397,29 @@ return view.extend({
 		var activeFile = this.getFieldValue('settings', fKey).trim();
 
 		var list = (this.payloads || []).filter(function(item) {
-			var isUdp = item.name.indexOf('udp-') === 0 || item.name.indexOf('preset_quic_') === 0 || item.name.indexOf('preset_stun_') === 0;
+			var isUdp = item.name.indexOf('udp-') === 0 || item.name.indexOf('preset_quic_') === 0 || item.name.indexOf('preset_stun_') === 0 || item.kind === 'QUIC Initial' || item.kind === 'STUN Binding';
 			return proto === 'udp' ? isUdp : !isUdp;
 		});
 		if (!list.length) {
 			return E('p', { 'style': 'color:#666' }, ['当前暂无已生成的二进制载荷文件。']);
 		}
+
+		var kindBadge = function(kind) {
+			var label = kind || '自定义二进制';
+			var bg = '#607d8b';
+			if (label.indexOf('TLS') === 0) bg = '#1565c0';
+			else if (label.indexOf('HTTP') === 0) bg = '#00838f';
+			else if (label.indexOf('QUIC') === 0) bg = '#6a1b9a';
+			else if (label.indexOf('STUN') === 0) bg = '#ef6c00';
+			return E('span', {
+				'style': 'display:inline-block;padding:1px 7px;border-radius:3px;font-size:11px;font-weight:bold;color:#fff;background:' + bg + ';'
+			}, [label]);
+		};
+
 		return E('table', { 'class': 'table' }, [
 			E('tr', { 'class': 'tr' }, [
 				E('th', { 'class': 'th' }, ['文件名']),
+				E('th', { 'class': 'th' }, ['类型']),
 				E('th', { 'class': 'th' }, ['大小']),
 				E('th', { 'class': 'th' }, ['操作'])
 			])
@@ -430,6 +444,7 @@ return view.extend({
 					E('span', { 'style': isActiveNow ? 'font-weight:bold;' : null }, [item.name]),
 					badgeNode
 				].filter(Boolean)),
+				E('td', { 'class': 'td' }, [kindBadge(item.kind)]),
 				E('td', { 'class': 'td' }, [String(item.size) + ' B']),
 				E('td', { 'class': 'td' }, [
 					E('button', {

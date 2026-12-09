@@ -1,0 +1,166 @@
+name: Build and Release FakeFlow Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '安装包版本号（例如 0.1.0，留空则使用 Makefile 默认值或 Tag 版本）'
+        required: false
+        type: string
+      release_tag:
+        description: '可选：指定 Release 标签名（如 v0.1.0），留空则使用触发的 Tag'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.format }} (${{ matrix.sdk_ver }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk_ver: "24.10.5"
+            format: "ipk"
+          - sdk_ver: "25.12.6"
+            format: "apk"
+
+    steps:
+      - name: Checkout FakeFlow repository
+        uses: actions/checkout@v4
+        with:
+          path: fakeflow-src
+
+      - name: Run repository syntax checks
+        run: |
+          cd fakeflow-src
+          make check
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ccache clang llvm lld ecj fastjar file g++ gawk \
+            gettext git libncurses5-dev libssl-dev libelf-dev python3 python3-setuptools \
+            python3-dev rsync swig unzip wget zlib1g-dev zstd xz-utils curl
+
+      - name: Cache OpenWrt SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: sdk
+          key: openwrt-sdk-x86_64-v2-${{ matrix.sdk_ver }}
+
+      - name: Download and setup SDK (Skipped if cached)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        env:
+          VER: ${{ matrix.sdk_ver }}
+        run: |
+          HOST="downloads.openwrt.org"
+          PATH_DIR="releases/${VER}/targets/x86/64/"
+          SDK_URL="https://${HOST}/${PATH_DIR}"
+          SDK_FILE=$(curl -fsSL "$SDK_URL" | grep -oE "openwrt-sdk-${VER}-x86-64_gcc-[^\"']+\.tar\.(xz|zst)" | head -n 1)
+          test -n "$SDK_FILE"
+          echo "Downloading ${SDK_URL}${SDK_FILE}..."
+          wget -q "${SDK_URL}${SDK_FILE}"
+          mkdir -p sdk
+          tar -xf "$SDK_FILE" -C sdk --strip-components=1
+          rm -f "$SDK_FILE"
+          cd sdk
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare sources, set version and compile
+        env:
+          INPUT_VER: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          SRC_ROOT="fakeflow-src"
+          if [ -d "${SRC_ROOT}/fakeflow" ] && [ -d "${SRC_ROOT}/luci-app-fakeflow" ]; then
+            PKG_BASE="${SRC_ROOT}"
+          elif [ -d "${SRC_ROOT}/package/fakeflow" ] && [ -d "${SRC_ROOT}/package/luci-app-fakeflow" ]; then
+            PKG_BASE="${SRC_ROOT}/package"
+          else
+            echo "未找到 fakeflow 或 luci-app-fakeflow 目录，当前目录内容："
+            ls -la "${SRC_ROOT}"
+            exit 1
+          fi
+
+          rm -rf sdk/package/fakeflow sdk/package/luci-app-fakeflow
+          cp -r "${PKG_BASE}/fakeflow" sdk/package/
+          cp -r "${PKG_BASE}/luci-app-fakeflow" sdk/package/
+
+          chmod -R u+rwX,go+rX sdk/package/fakeflow sdk/package/luci-app-fakeflow
+          for script_path in \
+            sdk/package/fakeflow/openwrt/fakeflow.init \
+            sdk/package/luci-app-fakeflow/root/usr/libexec/rpcd/fakeflow; do
+            [ -f "$script_path" ] && chmod -v 0755 "$script_path" || true
+          done
+
+          TARGET_VER="$INPUT_VER"
+          if [ -z "$TARGET_VER" ] && [ "$REF_TYPE" = "tag" ]; then
+            TARGET_VER="${REF_NAME#v}"
+          fi
+
+          if [ -n "$TARGET_VER" ]; then
+            echo "Setting PKG_VERSION to $TARGET_VER"
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${TARGET_VER}/g" sdk/package/fakeflow/Makefile
+            if grep -q "^PKG_VERSION:=" sdk/package/luci-app-fakeflow/Makefile; then
+              sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${TARGET_VER}/g" sdk/package/luci-app-fakeflow/Makefile
+            fi
+          fi
+
+          cd sdk
+          ./scripts/feeds install libbpf elfutils zlib iproute2 luci-base rpcd libubox jsonfilter || true
+          rm -rf bin/packages/ build_dir/target-*/fakeflow* build_dir/target-*/luci-app-fakeflow*
+          {
+            echo "CONFIG_PACKAGE_fakeflow=m"
+            echo "CONFIG_PACKAGE_luci-app-fakeflow=m"
+          } >> .config
+          make defconfig
+          make package/fakeflow/compile V=s BPF_CLANG=clang
+          make package/luci-app-fakeflow/compile V=s
+
+      - name: Collect built packages
+        env:
+          SDK_VER: ${{ matrix.sdk_ver }}
+          FMT: ${{ matrix.format }}
+        run: |
+          mkdir -p release_files
+          while IFS= read -r -d '' pkg; do
+            base=$(basename "$pkg")
+            ext="${base##*.}"
+            stem="${base%.*}"
+            cp "$pkg" "release_files/${stem}_ow${SDK_VER}_x86_64.${ext}"
+          done < <(find sdk/bin/ -type f \( -name "*fakeflow*.ipk" -o -name "*fakeflow*.apk" \) -print0)
+          ls -lh release_files/
+          test "$(ls -A release_files)"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.format }}-${{ matrix.sdk_ver }}
+          path: release_files/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all_packages
+          merge-multiple: true
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          files: all_packages/*

@@ -1,0 +1,35 @@
+{
+	"luci-app-fakeflow": {
+		"description": "Grant access to FakeFlow LuCI view and RPC methods",
+		"read": {
+			"ubus": {
+				"fakeflow": [
+					"get",
+					"status",
+					"validate",
+					"save",
+					"action",
+					"presets_save",
+					"payload_capture",
+					"payload_mock",
+					"payload_delete"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"fakeflow": [
+					"get",
+					"status",
+					"validate",
+					"save",
+					"action",
+					"presets_save",
+					"payload_capture",
+					"payload_mock",
+					"payload_delete"
+				]
+			}
+		}
+	}
+}

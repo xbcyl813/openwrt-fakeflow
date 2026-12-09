@@ -1,0 +1,839 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# rpcd exec plugin. All paths and commands are fixed; request text is never run.
+. /usr/share/libubox/jshn.sh
+umask 077
+
+config_file=/etc/fakeflow.toml
+service=/etc/init.d/fakeflow
+payload_dir=/etc/fakeflow/payloads
+presets_file=/etc/fakeflow/presets.conf
+lockdir=/var/lock/fakeflow-luci
+temporary=
+locked=0
+saved=0
+
+cleanup() {
+	[ -z "$temporary" ] || rm -f "$temporary"
+	if [ "$locked" = 1 ]; then rm -f "$lockdir/pid"; rmdir "$lockdir" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+revision() {
+	{ cat "$config_file" 2>/dev/null; cat "$presets_file" 2>/dev/null; uci -q export fakeflow; "$service" enabled >/dev/null 2>&1; echo "boot=$?"; } | sha256sum | cut -d ' ' -f 1
+}
+
+reply() {
+	json_init
+	json_add_boolean ok "$1"
+	json_add_string message "$2"
+	json_add_boolean saved "$saved"
+	json_add_string revision "$(revision)"
+	json_dump
+	exit 0
+}
+
+acquire() {
+	mkdir -p /var/lock
+	if ! mkdir "$lockdir" 2>/dev/null; then
+		local owner
+		owner="$(cat "$lockdir/pid" 2>/dev/null)"
+		case "$owner" in ''|*[!0-9]*) reply 0 '另一个配置操作正在执行，请稍后重试。';; esac
+		if kill -0 "$owner" 2>/dev/null; then reply 0 '另一个配置操作正在执行，请稍后重试。'; fi
+		rm -f "$lockdir/pid"
+		rmdir "$lockdir" 2>/dev/null && mkdir "$lockdir" 2>/dev/null || reply 0 '配置锁繁忙，请稍后重试。'
+	fi
+	locked=1
+	printf '%s\n' "$$" > "$lockdir/pid"
+}
+
+is_running() { /usr/sbin/fakeflow status >/dev/null 2>&1; }
+
+is_managed() {
+	ubus call service list '{"name":"fakeflow"}' 2>/dev/null |
+		jsonfilter -e '@.fakeflow.instances.*.running' 2>/dev/null | grep -q '^true$'
+}
+
+guard_manual() {
+	if is_running && ! is_managed; then
+		reply 0 '发现手动启动的 fakeflow。请先在原终端停止该实例，再通过 LuCI 启动服务。'
+	fi
+}
+
+wait_state() {
+	local expected="$1" i=0
+	while [ "$i" -lt 8 ]; do
+		if is_running; then [ "$expected" = 1 ] && return 0
+		else [ "$expected" = 0 ] && return 0; fi
+		i=$((i+1)); sleep 1
+	done
+	return 1
+}
+
+run_action() {
+	local action="$1" output
+	guard_manual
+	if [ "$action" != stop ]; then
+		[ "$(uci -q get fakeflow.main.enabled)" = 1 ] || reply 0 '请先勾选启用服务并保存。'
+		output="$(/usr/sbin/fakeflow validate --config "$config_file" 2>&1)" || reply 0 "$output"
+	fi
+	output="$("$service" "$action" 2>&1)" || reply 0 "$output"
+	if [ "$action" = stop ]; then
+		wait_state 0 || reply 0 '停止尚未完成，请查看运行日志。'
+	else
+		wait_state 1 || reply 0 '配置已保存，但服务未就绪。请检查接口、内核支持和运行日志。'
+	fi
+}
+
+json_escape_str() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS = "" }
+		{
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\r/, "\\r")
+			gsub(/\t/, "\\t")
+			if (NR > 1) printf "\\n"
+			printf "%s", $0
+		}
+	'
+}
+
+ensure_presets_file() {
+	mkdir -p /etc/fakeflow
+	if [ ! -f "$presets_file" ]; then
+		cat << 'EOF' > "$presets_file"
+domain|中国电信测速 (189)|speedtest.189.cn
+domain|天翼云盘|cloud.189.cn
+domain|湖北电信测速|speedtest.hb.189.cn
+domain|Speedtest 中国|www.speedtest.cn
+domain|Speedtest 国际|www.speedtest.net
+domain|百度网盘|pan.baidu.com
+domain|阿里云盘|aliyundrive.com
+domain|阿里盘|alipan.com
+domain|夸克网盘|pan.quark.cn
+domain|夸克云盘|drive.quark.cn
+sip|sip:742918365@voip.qq.com
+sip|sip:84927163054@zoomcrc.com
+sip|sip:2048@pbx.corp-net.local
+sip|sip:+8613958274610@ims.chinamobile.com
+EOF
+	fi
+}
+
+presets_json() {
+	ensure_presets_file
+	local out_hosts="" out_sips="" idx=0 first_h=1 first_s=1
+	local kind col1 col2
+	while IFS='|' read -r kind col1 col2; do
+		if [ "$kind" = "domain" ] && [ -n "$col2" ]; then
+			[ "$first_h" = 1 ] || out_hosts="${out_hosts},"
+			first_h=0
+			out_hosts="${out_hosts}{\"index\":$idx,\"name\":\"$(json_escape_str "$col1")\",\"type\":\"http\",\"host\":\"$(json_escape_str "$col2")\",\"active\":\"0\"}"
+			idx=$((idx+1))
+		elif [ "$kind" = "sip" ] && [ -n "$col1" ]; then
+			[ "$first_s" = 1 ] || out_sips="${out_sips},"
+			first_s=0
+			out_sips="${out_sips}\"$(json_escape_str "$col1")\""
+		fi
+	done < "$presets_file"
+	printf '{"domains":[%s],"sip_uris":[%s]}' "$out_hosts" "$out_sips"
+}
+
+payloads_json() {
+	mkdir -p "$payload_dir"
+	local items="" first=1 f base sz
+	for f in "$payload_dir"/*.bin; do
+		[ -f "$f" ] || continue
+		base="$(basename "$f")"
+		sz="$(wc -c < "$f" 2>/dev/null || echo 0)"
+		[ "$sz" -ge 1 ] && [ "$sz" -le 1200 ] || continue
+		[ "$first" = 1 ] || items="${items},"
+		first=0
+		items="${items}{\"name\":\"$(json_escape_str "$base")\",\"path\":\"$(json_escape_str "$f")\",\"size\":$sz}"
+	done
+	printf '[%s]' "$items"
+}
+
+status() {
+	local state stats logs enabled=0 boot=0 managed=0
+	state="$(/usr/sbin/fakeflow status 2>/dev/null)" || state='{"running":false}'
+	stats="$(/usr/sbin/fakeflow stats --json 2>/dev/null)" || stats='{}'
+	logs="$(logread -e fakeflow 2>/dev/null | tail -n 60)"
+	[ "$(uci -q get fakeflow.main.enabled)" != 1 ] || enabled=1
+	"$service" enabled >/dev/null 2>&1 && boot=1
+	is_managed && managed=1
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean enabled "$enabled"
+	json_add_boolean autostart "$boot"
+	json_add_boolean managed "$managed"
+	json_add_string status "$state"
+	json_add_string stats "$stats"
+	json_add_string logs "$logs"
+	json_add_string presets "$(presets_json)"
+	json_add_string payloads "$(payloads_json)"
+}
+
+valid_host() {
+	case "$1" in
+		''|*[' "'\\$'\r\n\t']*) return 1 ;;
+	esac
+	printf '%s' "$1" | grep -Eq '^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+$'
+}
+
+valid_sip() {
+	case "$1" in
+		sip:*@* ) ;;
+		* ) return 1 ;;
+	esac
+	case "$1" in
+		*[' "'\\$'\r\n\t']*) return 1 ;;
+	esac
+	return 0
+}
+
+valid_payload_name() {
+	printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._-]+\.bin$'
+}
+
+tiny_wait_100ms() {
+	if command -v usleep >/dev/null 2>&1; then
+		usleep 100000 2>/dev/null || sleep 1
+	else
+		sleep 1
+	fi
+}
+
+run_with_timeout() {
+	local sec="$1"
+	shift
+	local cmd_pid="" killer_pid="" rc=0
+	if command -v timeout >/dev/null 2>&1; then
+		timeout -k 1 "$sec" "$@"
+		return $?
+	fi
+	"$@" &
+	cmd_pid=$!
+	(
+		sleep "$sec" 2>/dev/null || true
+		kill -TERM "$cmd_pid" 2>/dev/null || true
+		sleep 1 2>/dev/null || true
+		kill -KILL "$cmd_pid" 2>/dev/null || true
+	) </dev/null >/dev/null 2>&1 &
+	killer_pid=$!
+	wait "$cmd_pid" 2>/dev/null
+	rc=$?
+	kill "$killer_pid" 2>/dev/null || true
+	wait "$killer_pid" 2>/dev/null || true
+	return "$rc"
+}
+
+resolve_target_ip() {
+	local host="$1" ip=""
+	if command -v nslookup >/dev/null 2>&1; then
+		ip=$(nslookup "$host" 2>/dev/null | awk '
+			/^Server:/ { in_srv=1; next }
+			/^Name:/ { in_srv=0; next }
+			/^Address([[:space:]]+[0-9]+)?:/ {
+				if (in_srv) next
+				line=$0
+				sub(/^Address([[:space:]]+[0-9]+)?:[[:space:]]*/, "", line)
+				sub(/[[:space:]].*$/, "", line)
+				sub(/#[0-9]+$/, "", line)
+				if (line != "" && line !~ /^127\.0\.0\./ && line != "::1") {
+					print line
+					exit
+				}
+			}
+		')
+	fi
+	if [ -z "$ip" ] && command -v getent >/dev/null 2>&1; then
+		ip=$(getent hosts "$host" 2>/dev/null | awk '$1 !~ /^127\.0\.0\./ && $1 != "::1" {print $1; exit}')
+	fi
+	printf "%s" "$ip"
+}
+
+probe_remote_endpoint() {
+	local proto="$1" host="$2" port="$3" path="$4"
+	local url="${proto}://${host}:${port}${path}"
+	local code=""
+
+	if command -v curl >/dev/null 2>&1; then
+		code=$(run_with_timeout 8 curl -k -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 \
+			-A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+			"$url" 2>/dev/null || true)
+		if [ -n "$code" ] && [ "$code" != "000" ]; then
+			printf "HTTP %s" "$code"
+			return 0
+		fi
+		return 1
+	fi
+
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		if run_with_timeout 8 uclient-fetch --no-check-certificate -q -T 5 -O /dev/null "$url" >/dev/null 2>&1; then
+			printf "连接成功 (uclient-fetch)"
+			return 0
+		fi
+	fi
+
+	if [ "$proto" = "https" ] && command -v openssl >/dev/null 2>&1; then
+		if printf 'Q\n' | run_with_timeout 6 openssl s_client -connect "${host}:${port}" -servername "$host" -brief >/dev/null 2>&1; then
+			printf "TLS 握手成功"
+			return 0
+		fi
+	fi
+
+	if command -v nc >/dev/null 2>&1; then
+		if run_with_timeout 5 nc -z -w 3 "$host" "$port" >/dev/null 2>&1; then
+			printf "TCP 端口可达"
+			return 0
+		fi
+	fi
+
+	return 1
+}
+
+capture_local_tls_client_hello() {
+	local sni="$1" out_file="$2"
+	local port_file="/tmp/ff_cap_port.$$"
+	local ready_file="/tmp/ff_cap_ready.$$"
+	local helper_script="/tmp/ff_cap_srv.$$"
+	local msg_log="/tmp/ff_cap_msg.$$"
+	local cap_pid="" local_port="" i=0
+
+	rm -f "$port_file" "$ready_file" "$out_file" "$helper_script" "$msg_log"
+
+	if command -v lua >/dev/null 2>&1 && lua -e 'local ok, n = pcall(require, "nixio"); os.exit((ok and n and n.bind) and 0 or 1)' >/dev/null 2>&1; then
+		cat <<'EOF' > "$helper_script"
+local nixio = require("nixio")
+local port_file, ready_file, out_file = arg[1], arg[2], arg[3]
+
+local srv, err = nixio.bind("127.0.0.1", 0, "inet", "stream")
+if not srv then os.exit(1) end
+srv:setsockopt("socket", "reuseaddr", 1)
+srv:listen(1)
+
+local _, port = srv:getsockname()
+local pf = io.open(port_file, "w")
+if pf then pf:write(tostring(port)); pf:close() end
+local rf = io.open(ready_file, "w")
+if rf then rf:write("1"); rf:close() end
+
+local poll_res = nixio.poll({{ fd = srv, events = nixio.poll_flags("in") }}, 5000)
+if poll_res and poll_res > 0 then
+	local cli = srv:accept()
+	if cli then
+		local chunks = {}
+		local total = 0
+		while total < 1200 do
+			local r = nixio.poll({{ fd = cli, events = nixio.poll_flags("in") }}, 1500)
+			if not r or r <= 0 then break end
+			local data = cli:recv(1200 - total)
+			if not data or #data == 0 then break end
+			chunks[#chunks + 1] = data
+			total = total + #data
+			local full = table.concat(chunks)
+			if #full >= 5 then
+				local b3 = string.byte(full, 4) or 0
+				local b4 = string.byte(full, 5) or 0
+				local rec_len = b3 * 256 + b4
+				local target_len = 5 + rec_len
+				if target_len > 5 and #full >= target_len then
+					full = string.sub(full, 1, target_len)
+					chunks = { full }
+					break
+				end
+			end
+		end
+		local buf = string.sub(table.concat(chunks), 1, 1200)
+		if #buf > 0 then
+			local of = io.open(out_file, "wb")
+			if of then of:write(buf); of:close() end
+		end
+		pcall(function() cli:close() end)
+	end
+end
+pcall(function() srv:close() end)
+EOF
+		lua "$helper_script" "$port_file" "$ready_file" "$out_file" </dev/null >/dev/null 2>&1 &
+		cap_pid=$!
+
+		while [ "$i" -lt 40 ]; do
+			if [ -s "$ready_file" ] && [ -s "$port_file" ]; then
+				local_port=$(cat "$port_file" 2>/dev/null)
+				break
+			fi
+			i=$((i + 1))
+			tiny_wait_100ms
+		done
+
+		if [ -n "$local_port" ] && command -v openssl >/dev/null 2>&1; then
+			printf 'Q\n' | run_with_timeout 4 openssl s_client -connect "127.0.0.1:${local_port}" -servername "$sni" \
+				-curves X25519:P-256:P-384 >/dev/null 2>&1 || \
+			printf 'Q\n' | run_with_timeout 4 openssl s_client -connect "127.0.0.1:${local_port}" -servername "$sni" >/dev/null 2>&1 || true
+		fi
+
+		tiny_wait_100ms
+		if [ -n "$cap_pid" ] && kill -0 "$cap_pid" >/dev/null 2>&1; then
+			kill "$cap_pid" >/dev/null 2>&1 || true
+		fi
+		[ -n "$cap_pid" ] && wait "$cap_pid" 2>/dev/null || true
+		rm -f "$port_file" "$ready_file" "$helper_script" "$msg_log"
+		[ -s "$out_file" ] && return 0
+	fi
+
+	if command -v openssl >/dev/null 2>&1 && command -v lua >/dev/null 2>&1; then
+		printf 'Q\n' | run_with_timeout 5 openssl s_client -connect "${sni}:443" -servername "$sni" \
+			-curves X25519:P-256:P-384 -msg >"$msg_log" 2>&1 || true
+		if [ ! -s "$msg_log" ]; then
+			printf 'Q\n' | run_with_timeout 5 openssl s_client -connect "${sni}:443" -servername "$sni" \
+				-msg >"$msg_log" 2>&1 || true
+		fi
+
+		cat <<'EOF' > "$helper_script"
+local in_path, out_path = arg[1], arg[2]
+local f = io.open(in_path, "r")
+if not f then os.exit(1) end
+
+local sending = false
+local hex_bytes = {}
+local target_len = nil
+
+for line in f:lines() do
+	if line:match("^%s*>>>") then
+		sending = true
+	elseif line:match("^%s*<<<") then
+		if #hex_bytes > 0 then break end
+		sending = false
+	elseif sending then
+		local body = line:match("^%s*[0-9a-fA-F]+%s*%-%s*(.+)$")
+		if body then
+			body = body:match("^(.-)%s+%-") or body
+			for byte_hex in body:gmatch("%f[%x][0-9a-fA-F][0-9a-fA-F]%f[^%x]") do
+				hex_bytes[#hex_bytes + 1] = tonumber(byte_hex, 16)
+				if not target_len and #hex_bytes >= 5 then
+					local b3 = hex_bytes[4] or 0
+					local b4 = hex_bytes[5] or 0
+					local rec_len = b3 * 256 + b4
+					if rec_len > 0 then
+						target_len = 5 + rec_len
+					end
+				end
+				if target_len and #hex_bytes >= target_len then
+					break
+				end
+				if #hex_bytes >= 1200 then
+					break
+				end
+			end
+			if target_len and #hex_bytes >= target_len then
+				break
+			end
+			if #hex_bytes >= 1200 then
+				break
+			end
+		end
+	end
+end
+f:close()
+
+if #hex_bytes == 0 then os.exit(1) end
+
+local limit = #hex_bytes
+if target_len and #hex_bytes >= target_len then
+	limit = target_len
+end
+if limit > 1200 then
+	limit = 1200
+end
+
+local of = io.open(out_path, "wb")
+if not of then os.exit(1) end
+for i = 1, limit do
+	of:write(string.char(hex_bytes[i]))
+end
+of:close()
+os.exit(0)
+EOF
+		if lua "$helper_script" "$msg_log" "$out_file" >/dev/null 2>&1 && [ -s "$out_file" ]; then
+			rm -f "$port_file" "$ready_file" "$helper_script" "$msg_log"
+			return 0
+		fi
+	fi
+
+	rm -f "$port_file" "$ready_file" "$helper_script" "$msg_log"
+	return 2
+}
+
+build_http_payload_file() {
+	local host="$1" port="$2" path="$3" out_file="$4"
+	local host_hdr="$host"
+	[ "$port" != "80" ] && host_hdr="${host}:${port}"
+
+	printf 'GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\nUpgrade-Insecure-Requests: 1\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\nAccept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\nAccept-Encoding: gzip, deflate\r\n\r\n' \
+		"$path" "$host_hdr" | head -c 1200 > "$out_file"
+	[ -s "$out_file" ]
+}
+
+capture_payload() {
+	local raw_target="$1" port_arg="$2"
+	local scheme="" rest="" hostport="" path="/" host="" port=""
+	local resolved_ip="" chosen_proto="" probe_info=""
+	local safe_host="" target="" tmp_bin="" sz=0 cap_rc=0 p_https="" p_http=""
+
+	raw_target=$(printf '%s' "$raw_target" | tr -d ' \t\r\n')
+	[ -n "$raw_target" ] || reply 0 '请输入目标域名或 URL。'
+
+	case "$raw_target" in
+		https://*) scheme="https"; rest="${raw_target#https://}" ;;
+		http://*)  scheme="http";  rest="${raw_target#http://}" ;;
+		*://*)     reply 0 '仅支持 http:// 或 https:// 协议前缀。' ;;
+		*)         rest="$raw_target" ;;
+	esac
+
+	case "$rest" in
+		*/*) hostport="${rest%%/*}"; path="/${rest#*/}" ;;
+		*)   hostport="$rest"; path="/" ;;
+	esac
+
+	case "$hostport" in
+		*:*) host="${hostport%%:*}"; port="${hostport#*:}" ;;
+		*)   host="$hostport"; port="" ;;
+	esac
+
+	[ -z "$port" ] && [ -n "$port_arg" ] && port="$port_arg"
+	valid_host "$host" || reply 0 '域名格式无效。'
+
+	if [ -n "$port" ]; then
+		case "$port" in ''|*[!0-9]*) reply 0 '端口必须在 1–65535 之间。' ;; esac
+		[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || reply 0 '端口必须在 1–65535 之间。'
+	fi
+
+	resolved_ip=$(resolve_target_ip "$host")
+	[ -n "$resolved_ip" ] || reply 0 "DNS 解析失败：无法解析域名 ${host}。"
+
+	if [ -n "$scheme" ]; then
+		[ -z "$port" ] && { [ "$scheme" = "https" ] && port=443 || port=80; }
+		probe_info=$(probe_remote_endpoint "$scheme" "$host" "$port" "$path") || \
+			reply 0 "连通性测试失败：无法连接到 ${host}:${port}（${resolved_ip}）。"
+		chosen_proto="$scheme"
+	else
+		p_https="${port:-443}"
+		p_http="${port:-80}"
+		if probe_info=$(probe_remote_endpoint "https" "$host" "$p_https" "$path"); then
+			chosen_proto="https"
+			port="$p_https"
+		elif probe_info=$(probe_remote_endpoint "http" "$host" "$p_http" "$path"); then
+			chosen_proto="http"
+			port="$p_http"
+		else
+			reply 0 "连通性测试失败：${host}（${resolved_ip}）的 HTTPS(${p_https}) 与 HTTP(${p_http}) 均无法连通。"
+		fi
+	fi
+
+	mkdir -p "$payload_dir"
+	safe_host="$(printf '%s' "$host" | tr -c 'A-Za-z0-9.-' '_')"
+	target="$payload_dir/tcp-${safe_host}-${port}.bin"
+	tmp_bin="$(mktemp "$payload_dir/.cap.XXXXXX")" || reply 0 '无法创建临时载荷文件。'
+
+	if [ "$chosen_proto" = "https" ]; then
+		capture_local_tls_client_hello "$host" "$tmp_bin"
+		cap_rc=$?
+		if [ "$cap_rc" -ne 0 ] || [ ! -s "$tmp_bin" ]; then
+			rm -f "$tmp_bin"
+			reply 0 "连通性测试通过（${probe_info}），但本地捕获 TLS ClientHello 首包失败（rc=${cap_rc}）。"
+		fi
+	else
+		if ! build_http_payload_file "$host" "$port" "$path" "$tmp_bin"; then
+			rm -f "$tmp_bin"
+			reply 0 '构建 HTTP 首包载荷失败。'
+		fi
+	fi
+
+	sz="$(wc -c < "$tmp_bin" 2>/dev/null || echo 0)"
+	if [ "$sz" -lt 1 ] || [ "$sz" -gt 1200 ]; then
+		rm -f "$tmp_bin"
+		reply 0 "捕获的数据包大小（${sz} 字节）超出 1–1200 字节限制。"
+	fi
+
+	mv -f "$tmp_bin" "$target" || { rm -f "$tmp_bin"; reply 0 '写入载荷文件失败。'; }
+	saved=1
+	reply 1 "测试通过（${resolved_ip} · ${probe_info}），已抓取 ${chosen_proto} 首包并保存为 $(basename "$target")（${sz} 字节）。"
+}
+
+rand_bytes_hex() {
+	local n="$1"
+	if command -v hexdump >/dev/null 2>&1; then
+		dd if=/dev/urandom bs=1 count="$n" 2>/dev/null | hexdump -v -e '1/1 "%02x"'
+		return 0
+	fi
+	if command -v od >/dev/null 2>&1; then
+		dd if=/dev/urandom bs=1 count="$n" 2>/dev/null | od -An -tx1 -v | tr -d ' \n'
+		return 0
+	fi
+	return 1
+}
+
+hex_to_bin() {
+	local hex="$1" out="$2"
+	: > "$out" || return 1
+	printf '%s' "$hex" | awk '
+		BEGIN {
+			for (i = 0; i < 16; i++) {
+				h[sprintf("%x", i)] = i
+				h[sprintf("%X", i)] = i
+			}
+		}
+		{
+			gsub(/[^0-9a-fA-F]/, "")
+			len = length($0)
+			for (i = 1; i + 1 <= len; i += 2) {
+				hi = substr($0, i, 1)
+				lo = substr($0, i + 1, 1)
+				val = h[hi] * 16 + h[lo]
+				printf "%c", val
+			}
+		}
+	' > "$out" 2>/dev/null
+	[ -s "$out" ]
+}
+
+build_stun_payload() {
+	local out="$1" target_size="$2"
+	local txid_hex="" hdr_hex="000100002112a442"
+	local tmp_hdr="/tmp/ff_stun_hdr.$$.bin" rc=1
+
+	txid_hex=$(rand_bytes_hex 12 2>/dev/null)
+	[ "${#txid_hex}" -eq 24 ] || txid_hex="4a6b7c8d9e0f123456789abc"
+
+	if hex_to_bin "${hdr_hex}${txid_hex}" "$tmp_hdr" && [ -s "$tmp_hdr" ]; then
+		if [ "$target_size" -le 20 ]; then
+			dd if="$tmp_hdr" bs=1 count="$target_size" of="$out" 2>/dev/null && [ -s "$out" ] && rc=0
+		else
+			{
+				cat "$tmp_hdr"
+				dd if=/dev/urandom bs=1 count=$((target_size - 20)) 2>/dev/null
+			} > "$out" 2>/dev/null && [ -s "$out" ] && rc=0
+		fi
+	fi
+	rm -f "$tmp_hdr"
+	return "$rc"
+}
+
+build_quic_payload() {
+	local out="$1" target_size="$2"
+	local dcid_hex="" scid_hex=""
+	local dcid_bin="/tmp/ff_dcid.$$.bin"
+	local scid_bin="/tmp/ff_scid.$$.bin"
+	local body_bin="/tmp/ff_qbody.$$.bin"
+	local tmp_full="/tmp/ff_qfull.$$.bin"
+	local body_len=0 rc=1
+
+	dcid_hex=$(rand_bytes_hex 8 2>/dev/null)
+	scid_hex=$(rand_bytes_hex 8 2>/dev/null)
+	[ "${#dcid_hex}" -eq 16 ] || dcid_hex="8394c8f03e515708"
+	[ "${#scid_hex}" -eq 16 ] || scid_hex="0123456789abcdef"
+
+	if [ "$target_size" -gt 24 ]; then
+		body_len=$((target_size - 24))
+	fi
+
+	if hex_to_bin "$dcid_hex" "$dcid_bin" && \
+	   hex_to_bin "$scid_hex" "$scid_bin" && \
+	   { [ "$body_len" -eq 0 ] || dd if=/dev/urandom bs=1 count="$body_len" of="$body_bin" 2>/dev/null; }; then
+		{
+			printf '\xc3\x00\x00\x00\x01'
+			printf '\x08'
+			cat "$dcid_bin"
+			printf '\x08'
+			cat "$scid_bin"
+			printf '\x00\x44\x75\x00\x00\x00\x00'
+			[ "$body_len" -gt 0 ] && cat "$body_bin"
+		} > "$tmp_full" 2>/dev/null && \
+		dd if="$tmp_full" bs=1 count="$target_size" of="$out" 2>/dev/null && \
+		[ -s "$out" ] && rc=0
+	fi
+	rm -f "$dcid_bin" "$scid_bin" "$body_bin" "$tmp_full"
+	return "$rc"
+}
+
+mock_udp_payload() {
+	local kind="$1" req_size="$2"
+	mkdir -p "$payload_dir"
+	local target tmp_bin sz
+
+	case "$kind" in
+		quic)
+			[ -n "$req_size" ] || req_size=1150
+			case "$req_size" in ''|*[!0-9]*) reply 0 '载荷字节数必须在 1–1200 之间。' ;; esac
+			[ "$req_size" -ge 1 ] && [ "$req_size" -le 1200 ] || reply 0 '载荷字节数必须在 1–1200 之间。'
+			target="$payload_dir/preset_quic_${req_size}b.bin"
+			tmp_bin="$(mktemp "$payload_dir/.mock.XXXXXX")" || reply 0 '无法创建临时文件。'
+			build_quic_payload "$tmp_bin" "$req_size" || { rm -f "$tmp_bin"; reply 0 '生成 QUIC 载荷失败。'; }
+			;;
+		stun)
+			[ -n "$req_size" ] || req_size=28
+			case "$req_size" in ''|*[!0-9]*) reply 0 '载荷字节数必须在 1–1200 之间。' ;; esac
+			[ "$req_size" -ge 1 ] && [ "$req_size" -le 1200 ] || reply 0 '载荷字节数必须在 1–1200 之间。'
+			target="$payload_dir/preset_stun_${req_size}b.bin"
+			tmp_bin="$(mktemp "$payload_dir/.mock.XXXXXX")" || reply 0 '无法创建临时文件。'
+			build_stun_payload "$tmp_bin" "$req_size" || { rm -f "$tmp_bin"; reply 0 '生成 STUN 载荷失败。'; }
+			;;
+		*)
+			reply 0 '不支持的 UDP 模拟载荷类型（仅支持 quic 或 stun）。'
+			;;
+	esac
+
+	sz="$(wc -c < "$tmp_bin" 2>/dev/null || echo 0)"
+	if [ "$sz" -lt 1 ] || [ "$sz" -gt 1200 ]; then
+		rm -f "$tmp_bin"
+		reply 0 '模拟载荷大小无效。'
+	fi
+
+	mv -f "$tmp_bin" "$target" || { rm -f "$tmp_bin"; reply 0 '保存模拟载荷失败。'; }
+	saved=1
+	reply 1 "已生成 UDP ${kind} 模拟载荷 $(basename "$target")（${sz} 字节），已加入候选列表。"
+}
+
+delete_payload_file() {
+	local del_name="$1"
+	valid_payload_name "$del_name" || reply 0 '载荷文件名无效。'
+	local del_path="$payload_dir/$del_name"
+	[ -f "$del_path" ] && [ ! -L "$del_path" ] || reply 0 '载荷文件不存在。'
+	rm -f "$del_path" || reply 0 '删除载荷文件失败。'
+	reply 1 "已删除载荷文件 $del_name。"
+}
+
+save_presets() {
+	ensure_presets_file
+	local p_type p_name p_host p_sip p_action
+	json_get_var p_type preset_type
+	json_get_var p_name preset_name
+	json_get_var p_host preset_host
+	json_get_var p_sip preset_sip
+	json_get_var p_action preset_action
+
+	local tmp_p
+	tmp_p="$(mktemp /etc/fakeflow/.presets.XXXXXX)" || reply 0 '无法创建临时预设文件。'
+
+	if [ "$p_type" = domain ]; then
+		if [ "$p_action" = delete ]; then
+			valid_host "$p_host" || { rm -f "$tmp_p"; reply 0 '待删除域名无效。'; }
+			awk -F'|' -v h="$p_host" '!( $1 == "domain" && $3 == h ) { print }' "$presets_file" > "$tmp_p" || { rm -f "$tmp_p"; reply 0 '更新域名预设失败。'; }
+			mv -f "$tmp_p" "$presets_file" && saved=1 && reply 1 "已删除域名预设 $p_host。"
+			rm -f "$tmp_p"; reply 0 '保存域名预设失败。'
+		else
+			valid_host "$p_host" || { rm -f "$tmp_p"; reply 0 '域名格式无效。'; }
+			[ -n "$p_name" ] || p_name="$p_host"
+			case "$p_name" in *['"'\\$'\r\n|']*) rm -f "$tmp_p"; reply 0 '模板名称包含非法字符。' ;; esac
+			awk -F'|' -v h="$p_host" '!( $1 == "domain" && $3 == h ) { print }' "$presets_file" > "$tmp_p" || { rm -f "$tmp_p"; reply 0 '更新域名预设失败。'; }
+			printf 'domain|%s|%s\n' "$p_name" "$p_host" >> "$tmp_p"
+			mv -f "$tmp_p" "$presets_file" && saved=1 && reply 1 "已添加域名预设 $p_name ($p_host)。"
+			rm -f "$tmp_p"; reply 0 '提交域名预设失败。'
+		fi
+	elif [ "$p_type" = sip ]; then
+		valid_sip "$p_sip" || { rm -f "$tmp_p"; reply 0 'SIP URI 格式无效（需以 sip: 开头并包含 @）。'; }
+		if [ "$p_action" = delete ]; then
+			awk -F'|' -v s="$p_sip" '!( $1 == "sip" && $2 == s ) { print }' "$presets_file" > "$tmp_p" || { rm -f "$tmp_p"; reply 0 '更新 SIP 预设失败。'; }
+			mv -f "$tmp_p" "$presets_file" && saved=1 && reply 1 "已删除 SIP 预设 $p_sip。"
+			rm -f "$tmp_p"; reply 0 '删除 SIP 预设失败。'
+		else
+			awk -F'|' -v s="$p_sip" '!( $1 == "sip" && $2 == s ) { print }' "$presets_file" > "$tmp_p" || { rm -f "$tmp_p"; reply 0 '更新 SIP 预设失败。'; }
+			printf 'sip|%s\n' "$p_sip" >> "$tmp_p"
+			mv -f "$tmp_p" "$presets_file" && saved=1 && reply 1 "已添加 SIP 预设 $p_sip。"
+			rm -f "$tmp_p"; reply 0 '添加 SIP 预设失败。'
+		fi
+	else
+		rm -f "$tmp_p"
+		reply 0 '不支持的预设类型。'
+	fi
+}
+
+case "$1" in
+	list)
+		printf '%s\n' '{"get":{},"status":{},"validate":{"config":""},"save":{"config":"","revision":"","enabled":true,"autostart":true,"apply":true},"action":{"action":""},"presets_save":{"preset_type":"","preset_name":"","preset_host":"","preset_sip":"","preset_action":""},"payload_capture":{"host":"","port":443},"payload_mock":{"kind":"","size":0},"payload_delete":{"name":""}}'
+		exit 0;;
+	call) ;;
+	*) exit 1;;
+esac
+
+case "$2" in
+	get)
+		acquire
+		[ -f "$config_file" ] || reply 0 '找不到 /etc/fakeflow.toml，请先安装 fakeflow。'
+		[ "$(wc -c < "$config_file")" -le 32768 ] || reply 0 '配置超过 32 KiB，请先精简注释或重复内容。'
+		status
+		json_add_string config "$(cat "$config_file")"
+		json_add_string revision "$(revision)"
+		json_add_string devices "$(ip -j link show 2>/dev/null)"
+		json_dump; exit 0;;
+	status) status; json_dump; exit 0;;
+	validate|save|action|presets_save|payload_capture|payload_mock|payload_delete)
+		;;
+	*) reply 0 '不支持的操作。';;
+esac
+
+input="$(head -c 262145)"
+[ "${#input}" -le 262144 ] || reply 0 '请求过大。'
+json_load "$input" || reply 0 '无效的 JSON 请求。'
+acquire
+
+if [ "$2" = presets_save ]; then
+	save_presets
+elif [ "$2" = payload_capture ]; then
+	json_get_var cap_host host
+	json_get_var cap_port port
+	capture_payload "$cap_host" "$cap_port"
+elif [ "$2" = payload_mock ]; then
+	json_get_var mock_kind kind
+	json_get_var mock_size size
+	mock_udp_payload "$mock_kind" "$mock_size"
+elif [ "$2" = payload_delete ]; then
+	json_get_var del_name name
+	delete_payload_file "$del_name"
+fi
+
+json_get_var content config
+json_get_var expected revision
+json_get_var enabled enabled
+json_get_var boot autostart
+json_get_var apply apply
+json_get_var action action
+json_get_type enabled_type enabled
+json_get_type boot_type autostart
+json_get_type apply_type apply
+json_get_type content_type config
+
+if [ "$2" = action ]; then
+	case "$action" in start|stop|restart|reload) run_action "$action"; reply 1 '服务操作已完成。';;
+		*) reply 0 '不支持的服务操作。';; esac
+fi
+
+[ "$content_type" = string ] && [ -n "$content" ] && [ "${#content}" -le 32768 ] || reply 0 '配置必须是非空文本，且不超过 32 KiB。'
+temporary="$(mktemp /etc/.fakeflow-luci.XXXXXX)" || reply 0 '无法创建临时配置。'
+printf '%s\n' "$content" > "$temporary" || reply 0 '无法写入临时配置。'
+output="$(/usr/sbin/fakeflow validate --config "$temporary" 2>&1)" || reply 0 "$output"
+[ "$2" != validate ] || reply 1 "$output"
+
+[ "$enabled_type" = boolean ] && [ "$boot_type" = boolean ] && [ "$apply_type" = boolean ] || reply 0 '服务开关必须是布尔值。'
+[ -n "$expected" ] && [ "$expected" = "$(revision)" ] || reply 0 '配置已被其他页面或终端修改，请重新加载后再保存。'
+[ ! -L "$config_file" ] || reply 0 '配置文件是符号链接，请在终端管理该配置。'
+[ "$apply" != 1 ] || guard_manual
+
+cp -p "$config_file" /etc/fakeflow.toml.luci-backup || reply 0 '无法备份原配置。'
+old_enabled="$(uci -q get fakeflow.main.enabled)"
+uci set fakeflow.main=service && uci set "fakeflow.main.enabled=$enabled" && uci commit fakeflow || reply 0 '无法保存服务开关。'
+if ! mv -f "$temporary" "$config_file"; then
+	uci set "fakeflow.main.enabled=${old_enabled:-0}"; uci commit fakeflow
+	reply 0 '无法替换配置文件。'
+fi
+temporary=
+saved=1
+if [ "$boot" = 1 ]; then "$service" enable; else "$service" disable; fi || reply 0 '配置已保存，但设置开机启动失败。'
+if [ "$apply" = 1 ]; then
+	if [ "$enabled" = 1 ]; then run_action restart; else run_action stop; fi
+	reply 1 '配置已保存并应用。'
+fi
+reply 1 '配置已保存；运行中的服务尚未应用这些修改。'

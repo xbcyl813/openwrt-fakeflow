@@ -20,7 +20,7 @@ check:
 		fi; \
 	done
 	@for mf in fakeflow/Makefile luci-app-fakeflow/Makefile; do \
-		v=$$(sed -n 's/^PKG_VERSION:=\(.*\)/\1/p' "$$mf" | head -n 1); \
+		v=$$(sed -n 's/^PKG_VERSION:=\(.*\)/\1/p' "$$mf" | tr -d '\r' | head -n 1); \
 		[ "$$v" = "$(VERSION)" ] || { echo "版本不一致：$$mf PKG_VERSION=$$v，顶层 Makefile VERSION=$(VERSION)"; exit 1; }; \
 	done
 	@if command -v node >/dev/null 2>&1; then \

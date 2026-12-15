@@ -1,0 +1,26 @@
+{
+	"admin/network/fakeflow": {
+		"title": "FakeFlow",
+		"order": 75,
+		"action": {
+			"type": "view",
+			"path": "fakeflow"
+		},
+		"depends": {
+			"acl": [ "luci-app-fakeflow" ],
+			"ubus": {
+				"fakeflow": [
+					"get",
+					"status",
+					"validate",
+					"save",
+					"action",
+					"presets_save",
+					"payload_capture",
+					"payload_mock",
+					"payload_delete"
+				]
+			}
+		}
+	}
+}

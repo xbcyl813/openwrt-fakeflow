@@ -78,6 +78,7 @@ jobs:
       - name: Prepare sources, set version and compile
         env:
           INPUT_VER: ${{ github.event.inputs.version }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -106,9 +107,17 @@ jobs:
           TARGET_VER="$INPUT_VER"
           if [ -z "$TARGET_VER" ] && [ "$REF_TYPE" = "tag" ]; then
             TARGET_VER="${REF_NAME#v}"
+          elif [ -z "$TARGET_VER" ] && [ -n "$INPUT_TAG" ]; then
+            TARGET_VER="${INPUT_TAG#v}"
           fi
 
           if [ -n "$TARGET_VER" ]; then
+            case "$TARGET_VER" in
+              ''|*[!0-9A-Za-z._-]*|.*|*..*)
+                echo "版本号格式无效：$TARGET_VER（只允许字母、数字、点、下划线和连字符）"
+                exit 1
+                ;;
+            esac
             echo "Setting PKG_VERSION to $TARGET_VER"
             sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${TARGET_VER}/g" sdk/package/fakeflow/Makefile
             if grep -q "^PKG_VERSION:=" sdk/package/luci-app-fakeflow/Makefile; then

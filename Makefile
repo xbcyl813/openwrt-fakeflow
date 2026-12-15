@@ -1,22 +1,27 @@
 .PHONY: help check sync pack
 
 PKG_NAME ?= fakeflow
-VERSION ?= 0.1.0
+VERSION ?= 1.0.1
 SDK_DIR ?= $(HOME)/openwrt-sdk
 
 help:
 	@echo "Targets:"
-	@echo "  make check   - 检查 shell/js/json 语法与脚本结构"
+	@echo "  make check   - 检查 shell/js/json 语法、脚本结构与版本一致性"
 	@echo "  make sync    - 同步 fakeflow 与 luci-app-fakeflow 到 $(SDK_DIR)/package/"
 	@echo "  make pack    - 打包当前仓库源码为发布归档"
 
 check:
 	@for f in \
 		fakeflow/openwrt/fakeflow.init \
+		fakeflow/openwrt/smoke-test.sh \
 		luci-app-fakeflow/root/usr/libexec/rpcd/fakeflow; do \
 		if [ -f "$$f" ]; then \
 			sh -n "$$f" || exit 1; \
 		fi; \
+	done
+	@for mf in fakeflow/Makefile luci-app-fakeflow/Makefile; do \
+		v=$$(sed -n 's/^PKG_VERSION:=\(.*\)/\1/p' "$$mf" | head -n 1); \
+		[ "$$v" = "$(VERSION)" ] || { echo "版本不一致：$$mf PKG_VERSION=$$v，顶层 Makefile VERSION=$(VERSION)"; exit 1; }; \
 	done
 	@if command -v node >/dev/null 2>&1; then \
 		for js in \
